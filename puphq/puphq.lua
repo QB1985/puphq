@@ -1,6 +1,6 @@
 addon.name      = 'PUPHQ';
 addon.author    = 'KS1985';
-addon.version   = '1.0.5';
+addon.version   = '1.0.6';
 addon.desc      = 'Puppetmaster control panel. Based on Puphelper by GetAwayCoxn, restyled after YunaUI (dark violet panel, pill choices, glowing bars).';
 addon.link      = 'https://github.com/QB1985/puphq';
 
@@ -236,6 +236,7 @@ end
 -- How many oils of the kinds that are ticked on you carry
 -- The level an oil asks for (the game's own item data) against the level you are at right now (level sync included)
 local oil_lv = {};
+local OIL_LV = { ['Automaton Oil'] = 15, ['Automaton Oil +1'] = 30, ['Automaton Oil +2'] = 50, ['Automaton Oil +3'] = 80 };   -- known requirements, used when the game data says 0
 local function oil_level(name)
     if oil_lv[name] == nil and oil_ids ~= nil then
         local lv = 0;
@@ -244,13 +245,22 @@ local function oil_level(name)
             local item = id and AshitaCore:GetResourceManager():GetItemById(id) or nil;
             if item ~= nil then lv = tonumber(item.Level) or 0; end
         end);
-        oil_lv[name] = lv;
+        oil_lv[name] = math.max(lv, OIL_LV[name] or 0);
     end
     return oil_lv[name] or 0;
 end
 local function my_level()
-    local ok, lv = pcall(function () return AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel(); end);
-    return (ok and tonumber(lv)) or 99;
+    -- the lowest of what the player data and the party list say, so a level sync is respected whichever one shows it
+    local best = nil;
+    local function take(f)
+        local ok, lv = pcall(f);
+        lv = ok and tonumber(lv) or nil;
+        if lv ~= nil and lv > 0 and (best == nil or lv < best) then best = lv; end
+        return lv;
+    end
+    local a = take(function () return AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel(); end);
+    local b = take(function () return AshitaCore:GetMemoryManager():GetParty():GetMemberMainJobLevel(0); end);
+    return best or 99, a, b;
 end
 local function oil_ok(name)                                          -- ticked on, and not above your (synced) level
     if type(cfg.oil_off) == 'table' and cfg.oil_off[name] then return false; end
@@ -321,7 +331,9 @@ local function repair_report()
     say('Oil ids: ' .. table.concat(ids, ', '));
     local lvs = {};
     for _, n in ipairs(OILS) do lvs[#lvs + 1] = n .. '=Lv' .. tostring(oil_level(n)); end
-    say('Your level: ' .. tostring(my_level()) .. '; oils ask for: ' .. table.concat(lvs, ', '));
+    local _, la, lb = my_level();
+    say('Level readings: player ' .. tostring(la) .. ', party ' .. tostring(lb));
+    say('Your level: ' .. tostring((my_level())) .. '; oils ask for: ' .. table.concat(lvs, ', '));
     for _, c in ipairs(OIL_BAGS) do
         local found = {};
         local ok, max = pcall(function () return inv:GetContainerCountMax(c) or -1; end);
@@ -892,7 +904,7 @@ local function tick()
     end
 
     -- 1) Repair (the best ticked oil is put in the Ammo slot first; not while resting)
-    if (tonumber(cfg.repair) or 0) > 0 and not st.resting and (rc['Repair'] or 0) == 0 and oils_usable() > 0 and st.pet.hp * 100 < cfg.repair then
+    if (tonumber(cfg.repair) or 0) > 0 and not st.resting and (rc['Repair'] or 0) == 0 and (st.repair_off_until or 0) <= now and oils_usable() > 0 and st.pet.hp * 100 < cfg.repair then
         local dist = math.sqrt(tonumber(ent:GetDistance(st.pet.idx)) or 0);      -- (GetDistance is squared)
         if dist < 20 then
             -- the gear swappers are told to leave the Ammo slot alone first
@@ -904,6 +916,15 @@ local function tick()
             if best ~= nil and worn ~= best then
                 if now - (st.oil_equip_at or 0) > 3 then
                     st.oil_equip_at = now;
+                    st.oil_tries = (st.oil_tries or 0) + 1;
+                    if st.oil_tries > 4 then
+                        -- the oil will not go on: stop trying for a while so the other actions (Deploy, Maneuvers) carry on
+                        st.oil_tries = 0; st.repair_off_until = now + 30;
+                        ammo_lock(false);
+                        print(chat.header(addon.name):append(chat.error('Could not put ' .. best .. ' on; Auto Repair paused for 30 seconds. Check /puphq debug.')));
+                        return false;
+                    end
+                    if st.oil_tries == 3 then ammo_lock(false); end   -- (in case a swapper's lock is what is blocking the equip)
                     -- the equip packet (0x50: slot in the bag, the Ammo slot, which bag), then the command as well
                     local loc = st.oil_loc and st.oil_loc[best];
                     if loc then
@@ -922,6 +943,7 @@ local function tick()
                 end
                 return true;                                         -- (Repair goes out once the oil is on)
             end
+            st.oil_tries = 0;
             send('/ja "Repair" <me>');
             st.repair_sent = now;
             if st.dbg then say('Repair: sent (wearing ' .. tostring(worn) .. '; ' .. tostring(why) .. ')'); end
