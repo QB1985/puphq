@@ -1,6 +1,6 @@
 addon.name      = 'PUPHQ';
 addon.author    = 'KS1985';
-addon.version   = '1.0.4';
+addon.version   = '1.0.3';
 addon.desc      = 'Puppetmaster control panel. Based on Puphelper by GetAwayCoxn, restyled after YunaUI (dark violet panel, pill choices, glowing bars).';
 addon.link      = 'https://github.com/QB1985/puphq';
 
@@ -234,10 +234,33 @@ local function count_oils()
 end
 
 -- How many oils of the kinds that are ticked on you carry
+-- The level an oil asks for (the game's own item data) against the level you are at right now (level sync included)
+local oil_lv = {};
+local function oil_level(name)
+    if oil_lv[name] == nil and oil_ids ~= nil then
+        local lv = 0;
+        pcall(function ()
+            local id = oil_ids and oil_ids[name];
+            local item = id and AshitaCore:GetResourceManager():GetItemById(id) or nil;
+            if item ~= nil then lv = tonumber(item.Level) or 0; end
+        end);
+        oil_lv[name] = lv;
+    end
+    return oil_lv[name] or 0;
+end
+local function my_level()
+    local ok, lv = pcall(function () return AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel(); end);
+    return (ok and tonumber(lv)) or 99;
+end
+local function oil_ok(name)                                          -- ticked on, and not above your (synced) level
+    if type(cfg.oil_off) == 'table' and cfg.oil_off[name] then return false; end
+    return oil_level(name) <= my_level();
+end
+
 local function oils_usable()
     local n = 0;
     for _, name in ipairs(OILS) do
-        if not (type(cfg.oil_off) == 'table' and cfg.oil_off[name]) then n = n + ((st.oil_counts or {})[name] or 0); end
+        if oil_ok(name) then n = n + ((st.oil_counts or {})[name] or 0); end
     end
     return n;
 end
@@ -264,7 +287,7 @@ end
 -- The best oil kind that is ticked and that you carry (in the bag or a wardrobe)
 local function best_usable_oil()
     for _, name in ipairs(OILS) do
-        if not (type(cfg.oil_off) == 'table' and cfg.oil_off[name]) and ((st.oil_counts or {})[name] or 0) > 0 then return name; end
+        if oil_ok(name) and ((st.oil_counts or {})[name] or 0) > 0 then return name; end
     end
     return nil;
 end
@@ -296,6 +319,9 @@ local function repair_report()
     local ids = {};
     for _, n in ipairs(OILS) do ids[#ids + 1] = n .. '=' .. tostring(oil_ids[n]); end
     say('Oil ids: ' .. table.concat(ids, ', '));
+    local lvs = {};
+    for _, n in ipairs(OILS) do lvs[#lvs + 1] = n .. '=Lv' .. tostring(oil_level(n)); end
+    say('Your level: ' .. tostring(my_level()) .. '; oils ask for: ' .. table.concat(lvs, ', '));
     for _, c in ipairs(OIL_BAGS) do
         local found = {};
         local ok, max = pcall(function () return inv:GetContainerCountMax(c) or -1; end);
@@ -733,7 +759,28 @@ local function overload_start(why)
     print(chat.header(addon.name):append(chat.message('Overloaded (' .. why .. '): maneuver set ' .. target .. ' is on until the burden drops below ' .. tostring(cfg.ol_exit) .. '%.')));
 end
 
+-- While Auto Repair picks the oil, the gear swappers are told to leave the Ammo slot alone (and to take it back afterwards).
+-- Change these to the commands your swapper uses, or empty the lists to send nothing.
+local AMMO_LOCK   = { '/lac disable ammo', '/ns disable ammo' };
+local AMMO_UNLOCK = { '/lac enable ammo',  '/ns enable ammo' };
+
+local function ammo_lock(on)
+    for _, c in ipairs(on and AMMO_LOCK or AMMO_UNLOCK) do AshitaCore:GetChatManager():QueueCommand(1, c); end
+    if not on then st.ammo_lock, st.repair_sent = nil, nil; end
+    if st.dbg then print(chat.header(addon.name):append(chat.message('Ammo slot ' .. (on and 'locked' or 'unlocked') .. ' for the gear swappers.'))); end
+end
+
+-- Let the Ammo slot go again once Repair has gone off (its recast started), or after a while if it never did
+local function ammo_unlock_check()
+    if st.ammo_lock == nil then return; end
+    local now = os.clock();
+    local sent = st.repair_sent ~= nil and st.repair_sent >= st.ammo_lock;
+    local ok, rc = pcall(recast_map);
+    if (sent and ok and (rc['Repair'] or 0) > 0) or now - st.ammo_lock > 10 then ammo_lock(false); end
+end
+
 local function overload_check(player)
+    pcall(ammo_unlock_check);
     local total = maneuver_total(player);
     -- Heatsink among the automaton's attachments, and how many Water Maneuvers are on (both make the burden fall faster)
     local okp = pcall(read_pup, false);
@@ -848,6 +895,9 @@ local function tick()
     if (tonumber(cfg.repair) or 0) > 0 and not st.resting and (rc['Repair'] or 0) == 0 and oils_usable() > 0 and st.pet.hp * 100 < cfg.repair then
         local dist = math.sqrt(tonumber(ent:GetDistance(st.pet.idx)) or 0);      -- (GetDistance is squared)
         if dist < 20 then
+            -- the gear swappers are told to leave the Ammo slot alone first
+            if st.ammo_lock == nil then ammo_lock(true); st.ammo_lock = now; end
+            if now - st.ammo_lock < 0.6 then return true; end
             -- Repair uses the oil in the Ammo slot, so the best oil is put there first (it can come from a wardrobe)
             local best = best_usable_oil();
             local worn, why = equipped_oil();
@@ -873,6 +923,7 @@ local function tick()
                 return true;                                         -- (Repair goes out once the oil is on)
             end
             send('/ja "Repair" <me>');
+            st.repair_sent = now;
             if st.dbg then say('Repair: sent (wearing ' .. tostring(worn) .. '; ' .. tostring(why) .. ')'); end
             return true;
         end
@@ -1391,7 +1442,8 @@ local function oil_block()
             dl:AddLine({ cx - 3, cy + 0.2 }, { cx - 0.8, cy + 2.6 }, ck, 1.7);
             dl:AddLine({ cx - 0.8, cy + 2.6 }, { cx + 3.3, cy - 2.6 }, ck, 1.7);
         end
-        dl:AddText({ x + 26, y + 2 }, u32((on and n > 0) and C.text or C.muted), name);
+        local lvok = oil_level(name) <= my_level();
+        dl:AddText({ x + 26, y + 2 }, u32((on and n > 0 and lvok) and C.text or C.muted), lvok and name or (name .. '  (Lv ' .. oil_level(name) .. ')'));
         local ns = tostring(n);
         local nw = imgui.CalcTextSize(ns);
         dl:AddText({ x + ROW_W - nw - 2, y + 2 }, u32(n > 0 and { C.gold[1], C.gold[2], C.gold[3], 1 } or C.muted), ns);
